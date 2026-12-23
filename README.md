@@ -4,6 +4,8 @@ Vera drafts a WhatsApp message from category, merchant, trigger and optional cus
 
 ## How it works
 
+The API ranks eligible triggers by urgency, explicit planning intent and time remaining. Each recipient can receive one message at a simulated instant. Lower-priority events remain eligible if the caller offers them again on a later tick. Vera remembers the last five sends per recipient until teardown and checks recent wording before selecting a draft.
+
 - Select the audience and trigger handler. Resolve cited digest items by ID and use only active offers. Prefer the latest merchant figures when the event lacks a metric.
 - Give the recipient one decision. A restaurant owner gets a quantity and price calculation. A patient gets times supplied by the clinic. A pharmacy reminder omits medication names and promotions.
 - Separate a draft from permission to send. The example file contains every required pair. Live delivery checks ownership, consent, expiry, placeholders, opt-outs and duplicate keys per recipient. An empty action list is intentional when evidence is missing.

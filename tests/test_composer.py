@@ -158,3 +158,19 @@ def test_match_dates_do_not_assume_weekday_or_attendance(pairs):
     cat, merchant, trigger, _ = contexts_for(pairs[20])
     text = compose(cat, merchant, trigger)["body"]
     assert "26 Apr" in text and "Saturday" not in text and "12%" not in text
+
+
+def test_recent_send_uses_alternative_without_repeating(pairs):
+    category, merchant, trigger, _ = contexts_for(pairs[4])
+    first = compose(category, merchant, trigger)
+    merchant["conversation_history"] = [{"from":"vera","body":first["body"]}]
+    second = compose(category, merchant, trigger)
+    assert second["body"] and first["body"] != second["body"]
+    assert second["send_as"] == first["send_as"]
+
+
+def test_strongest_rising_demand_uses_updated_context(pairs):
+    category, merchant, trigger, _ = contexts_for(pairs[4])
+    trigger["payload"]["trends"] = ["sunscreen_demand_+18", "ORS_demand_+55"]
+    text = compose(category, merchant, trigger)["body"]
+    assert "ORS" in text and "55%" in text and "18%" not in text

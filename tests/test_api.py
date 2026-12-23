@@ -330,7 +330,8 @@ def test_shared_suppression_key_and_digest_followup(client):
     item = next(d for d in updated["digest"] if d["id"] == trigger["payload"]["top_item_id"])
     item["summary"] = "Updated clinical summary."
     push(client, "category", "cat-key-dentists", 2, updated)
-    answer = client.post("/v1/reply", json={"conversation_id": actions[0]["conversation_id"],
+    action = next(a for a in actions if a["merchant_id"] == merchant["merchant_id"])
+    answer = client.post("/v1/reply", json={"conversation_id": action["conversation_id"],
         "merchant_id":merchant["merchant_id"], "message":"Yes, send the abstract"}).json()
     assert item["summary"] in answer["body"]
 
@@ -344,10 +345,50 @@ def test_seed_replay_in_simulated_time(client):
     ids = [p.stem for p in sorted((DATA / "triggers").glob("*.json"))]
     tick = dict(now="2026-04-26T10:00:00Z", available_triggers=ids)
     actions = []
-    for _ in range(3):
+    for minute in range(0, 25, 5):
+        tick["now"] = f"2026-04-26T10:{minute:02d}:00Z"
         batch = client.post("/v1/tick", json=tick).json()["actions"]
+        assert len({(a["merchant_id"],a["customer_id"]) for a in batch}) == len(batch)
+        if minute == 0:
+            assert len(batch) == 15
+            assert any(a["trigger_id"].startswith("trg_018_") for a in batch)
+            assert not any(a["trigger_id"].startswith("trg_020_") for a in batch)
         assert len(batch) <= 20
         actions.extend(batch)
     assert not batch
     assert len(actions) == len(set(a["conversation_id"] for a in actions)) == 25
     assert all(bot._message_is_safe(a["body"]) for a in actions)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_priority_eligibility_and_deferral(client, reverse):
+    merchant, original = seed_research(client)
+    urgent = dict(original, id="urgent", urgency=4, suppression_key="new",
+                  kind="perf_dip", payload={"metric":"calls", "delta_pct":-0.42})
+    expired = dict(urgent, id="expired", urgency=5, expires_at="2026-04-20T00:00:00Z")
+    missing = dict(original, id="missing", urgency=5, payload={"top_item_id":"absent"})
+    for event in [urgent, expired, missing]:
+        push(client, "trigger", event["id"], 1, event)
+    ids = [original["id"], "urgent", "missing", "expired"]
+    tick = dict(now="2026-04-26T10:00:00Z", available_triggers=ids[::-1] if reverse else ids)
+    first = client.post("/v1/tick",json=tick).json()["actions"]
+    assert [a["trigger_id"] for a in first] == ["urgent"]
+    assert "42%" in first[0]["body"]
+    assert client.post("/v1/tick",json=tick).json()["actions"] == []
+    tick["now"] = "2026-04-26T10:05:00Z"
+    later = client.post("/v1/tick",json=tick).json()["actions"]
+    assert [a["trigger_id"] for a in later] == [original["id"]]
+
+
+def test_priority_before_twenty_action_cap(client):
+    merchant, original = seed_research(client)
+    ids = []
+    for index in range(23):
+        mid, tid = f"merchant{index}", f"trigger{index}"
+        push(client, "merchant", mid, 1, dict(merchant,merchant_id=mid))
+        push(client, "trigger", tid, 1, dict(original,id=tid,merchant_id=mid,urgency=5 if index==22 else 1))
+        ids.append(tid)
+    tick = dict(now="2026-04-26T10:00:00Z", available_triggers=ids)
+    actions = client.post("/v1/tick",json=tick).json()["actions"]
+    assert len(actions) == 20
+    assert actions[0]["trigger_id"] == ids[-1]

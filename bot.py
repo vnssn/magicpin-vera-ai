@@ -95,6 +95,7 @@ SUPPORTED_KINDS = {
 
 # A tiny in-memory dedup ledger for /v1/tick.
 _sent_suppressions: set[tuple[str, str, str]] = set()
+_recent_sends: dict[tuple[str, str], list[tuple[datetime, str]]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -1061,6 +1062,75 @@ HANDLERS = {
 # ---------------------------------------------------------------------------
 # Public composer
 # ---------------------------------------------------------------------------
+def _message_options(category, merchant, trigger, customer, original):
+    """Return grounded alternatives with the same delivery purpose and reply contract."""
+    yield original, 0.0
+    body, cta, reason = original
+    if not body:
+        return
+    data = trigger.get("payload") or {}
+    kind = trigger.get("kind")
+    shop = _merchant_name(merchant)
+    who = _owner_salutation(merchant, category)
+    area = _locality(merchant)
+    name = _customer_name(customer)
+    hindi = _language_mode(customer) != "english"
+    slug = merchant.get("category_slug")
+    if customer:
+        if kind == "appointment_tomorrow" and data.get("placeholder") and hindi:
+            yield (f"Namaste {name}, {shop}, {area} se. Kal aap aa paayenge? "
+                   "Appointment confirm karne ke liye 1, time badalne ke liye 2 bhejein.", cta, reason), 1.0
+        return
+
+    # Keep alternate phrasing for follow-ups when the default wording was recently used.
+    perf = merchant.get("performance") or {}
+    change = (perf.get("delta_7d") or {}).get("calls_pct")
+    if kind == "dormant_with_vera" and isinstance(change, (int, float)) and change and slug in {"restaurants", "salons"}:
+        topic = "menu" if slug == "restaurants" else "service list"
+        days = data.get("days_since_last_merchant_message")
+        intro = f"it’s been {days} days. " if days else "a quick update. "
+        direction = "fell" if change < 0 else "rose"
+        yield (f"{who}, {intro}Calls to {shop} {direction} {_pct_abs(change)} in 7 days. "
+               f"Want a clearer {topic} for your Google listing?", cta, reason), -0.5
+    if kind == "perf_spike" and data.get("likely_driver") and isinstance(data.get("delta_pct"), (float, int)) and data["delta_pct"] > 0:
+        driver = _clean_list_item(data["likely_driver"])
+        window = _window_text(data.get("window"))
+        metric = _metric_word(data.get("metric"))
+        yield (f"{who}, {metric} at {shop} rose {_pct_abs(data['delta_pct'])} in {window}. "
+               f"The {driver} may be helping. Want a follow-up post while interest is up?", cta, reason), -0.5
+    if kind == "category_seasonal" and data.get("season"):
+        for trend in data.get("trends") or []:
+            match = re.fullmatch(r"(.+)_demand_([+-]\d+)", str(trend))
+            if match and int(match[2]) > 0:
+                item = _clean_list_item(match[1])
+                season = _clean_list_item(data["season"])
+                yield (f"{who}, {season} demand for {item} is up {match[2][1:]}%. "
+                       f"Want a stock checklist for {shop} before the next order?", cta,
+                       f"Prioritize the rise in {item} demand before restocking."), min(int(match[2]), 100) / 100
+
+
+def _choose_message(category, merchant, trigger, customer, original):
+    history = (customer or merchant).get("conversation_history") or []
+    previous = [_norm(t.get("body")).casefold() for t in history
+                if isinstance(t, dict) and t.get("from") in {"vera", "bot", "merchant_on_behalf"}]
+
+    def quality(candidate):
+        option, relevance = candidate
+        text = option[0].casefold()
+        words = set(text.split())
+        overlap = max((len(words & set(old.split())) / max(1,len(words | set(old.split())))
+                       for old in previous[-5:]), default=0)
+        # Prefer a single signal and avoid near-duplicates of recent outreach.
+        return (relevance - 3 * overlap - max(0, text.count("%") - 1)
+                - max(0, len(text) - 160) / 80)
+
+    candidates = [(o, weight) for o, weight in _message_options(category, merchant, trigger, customer, original)
+                  if o[0] and o[0].casefold() not in previous and o[0].count("?") <= 1]
+    if not candidates:
+        return "", "none", "No new message to send."
+    return max(candidates, key=quality)[0]
+
+
 def compose(
     category: dict[str, Any],
     merchant: dict[str, Any],
@@ -1111,7 +1181,8 @@ def compose(
     handler = HANDLERS.get(kind, _h_generic)
     if customer and kind not in REMINDER_SCOPES and kind not in MARKETING_SCOPES:
         handler = _h_generic
-    body, cta, facts = handler(category, merchant, trigger, customer)
+    original = handler(category, merchant, trigger, customer)
+    body, cta, facts = _choose_message(category, merchant, trigger, customer, original)
     identity = merchant.get("identity") or {}
     languages = identity.get("languages") or []
     preference = identity.get("language_pref") or (languages[0] if languages else "")
@@ -1296,6 +1367,7 @@ def reset_runtime_state() -> None:
     store.clear()
     conversation.reset()
     _sent_suppressions.clear()
+    _recent_sends.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1412,6 +1484,28 @@ async def push_context(body: ContextBody):
     }
 
 
+def _priority(trigger: dict, now: datetime, requested_id: str) -> tuple:
+    """Lower sort keys win. Prefer urgent, actionable, time-sensitive requests."""
+    raw = trigger.get("urgency")
+    urgency = int(raw) if str(raw) in {"1", "2", "3", "4", "5"} else 1
+    kind = trigger.get("kind")
+    direct = kind == "active_planning_intent"
+    expires = _parse_dt(trigger.get("expires_at"))
+    remaining = (expires - now).total_seconds() if expires else float("inf")
+    return (-urgency, not direct, remaining, requested_id)
+
+
+def _ranked_events(ids, now):
+    events = []
+    for key in dict.fromkeys(ids):
+        trigger = store.find_trigger(key)
+        if not trigger or _is_expired(trigger, now):
+            continue
+        events.append((_priority(trigger, now, key), key, trigger))
+    for _, key, trigger in sorted(events):
+        yield key, trigger
+
+
 @app.post("/v1/tick")
 async def tick(body: TickBody):
     now = _parse_dt(body.now)
@@ -1427,15 +1521,11 @@ async def tick(body: TickBody):
         )
 
     actions: list[dict[str, Any]] = []
-    for requested_id in body.available_triggers:
+    delivered = set()
+    for requested_id, trigger in _ranked_events(body.available_triggers, now):
         if len(actions) >= 20:
             break
         try:
-            trigger = store.find_trigger(requested_id)
-            if not trigger:
-                continue
-            if _is_expired(trigger, now):
-                continue
             payload = trigger.get("payload") or {}
             if payload.get("placeholder") is True:
                 continue
@@ -1461,6 +1551,10 @@ async def tick(body: TickBody):
 
             customer = None
             customer_id = _norm(trigger.get("customer_id"))
+            recipient = (merchant_id, customer_id)
+            history = _recent_sends.get(recipient, [])
+            if recipient in delivered or (history and history[-1][0] >= now):
+                continue
             if _norm(trigger.get("scope")) == "customer" or customer_id:
                 customer = store.find_customer(customer_id)
                 if not customer:
@@ -1483,6 +1577,16 @@ async def tick(body: TickBody):
                 # Never reuse a conversation ID to start a second conversation.
                 continue
 
+            # Only actual deliveries count. An ineligible higher-priority event
+            # must leave the recipient available to the next candidate.
+            prior = [{"from": "vera", "body": text} for _, text in history]
+            if prior:
+                target = customer or merchant
+                updated = dict(target, conversation_history=(target.get("conversation_history") or []) + prior)
+                if customer:
+                    customer = updated
+                else:
+                    merchant = updated
             result = compose(category, merchant, trigger, customer)
             if not result.get("body") or not _message_is_safe(result["body"]):
                 continue
@@ -1512,6 +1616,8 @@ async def tick(body: TickBody):
                 first_body=result["body"],
             )
             _sent_suppressions.add(recipient_key)
+            delivered.add(recipient)
+            _recent_sends[recipient] = (history + [(now, result["body"])])[-5:]
             actions.append(action)
         except Exception:
             # Never let one malformed trigger take down the whole tick.
