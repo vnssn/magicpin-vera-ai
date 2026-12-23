@@ -343,6 +343,83 @@ def _active_offers(state: ConversationState) -> list[str]:
     ]
 
 
+def _requested_draft(state: ConversationState, message: str) -> Optional[dict[str, Any]]:
+    """Complete the current ask from the same merchant and event as the opener."""
+    kind = _kind(state)
+    name = _merchant_name(state)
+    data = (state.trigger or {}).get("payload") or {}
+    merchant = state.merchant or {}
+    offers = _active_offers(state)
+    norm = _normalise(message)
+    accepted = _is_positive(message) or norm in {"send it", "show me", "draft it", "send draft", "send checklist"}
+
+    def draft(text, cta="none"):
+        state.action_confirmed = True
+        return _send(state, text, cta, "Provide the requested draft here for review. Nothing has been published.")
+
+    if kind == "ipl_match_today" and state.action_confirmed:
+        cutoff = re.fullmatch(r"(?:by )?((?:1[0-2]|0?[1-9])(?::[0-5][0-9])? ?[ap]m)", message.strip(), re.I)
+        if cutoff:
+            return draft(f"Updated draft: “Watching {data.get('match') or 'the match'}? "
+                         f"Pick up your order from {name} by {cutoff[1]} before the first ball.”")
+    if kind in {"festival_upcoming", "festival", "curious_ask_due"} and len(offers) >= 2:
+        selected = next((offer for offer in offers[:2] if _normalise(offer.split("@")[0]) in norm), None)
+        if norm in {"1", "2"}:
+            selected = offers[int(norm)-1]
+        if selected:
+            occasion = f" for {data['festival']}" if data.get("festival") else ""
+            return draft(f"Google post draft: “Planning ahead{occasion}? {selected} at {name}. Message us for timings.”")
+        if accepted and not state.action_confirmed:
+            return _send(state, f"Which should lead the post for {name}? Reply 1 for {offers[0]} or 2 for {offers[1]}.",
+                         "open_ended", "Confirm the service before drafting.")
+    if state.action_confirmed:
+        return None
+    if kind == "active_planning_intent" and "thali" in str(data.get("intent_topic")):
+        offer = next((o for o in offers if "thali" in o.lower()), "")
+        price = re.search(r"₹\s*([0-9,]+)", offer)
+        quantity = re.fullmatch(r"(?:we can do )?([1-9][0-9]{0,3})(?: extra)?(?: thalis?)?", norm)
+        if quantity and price:
+            count = int(quantity[1])
+            total = count * int(price[1].replace(",", ""))
+            return draft(f"Office lunch draft: “{name} — {offer}. Up to {count} lunches per order "
+                         f"({count} for ₹{total:,}). Message us with your office location and lunch date.”")
+        if accepted and price:
+            return _send(state, f"How many extra thalis can {name} prepare per weekday at {offer.split('@')[-1].strip()} each?",
+                         "open_ended", "Get kitchen capacity before quoting a group total.")
+    if not accepted:
+        return None
+    if kind == "competitor_opened" and offers:
+        return draft(f"Google post draft: “{offers[0]} at {name}. Includes [confirmed services]. "
+                     "Message us for appointment times.” What should replace the brackets?", "open_ended")
+    if kind == "supply_alert" and data.get("affected_batches"):
+        rows = [f"{batch} | ___ | ___ | ___" for batch in data["affected_batches"]]
+        return draft(f"{name} · {data.get('molecule','Stock')} check\nBatch | Units | Location | Checked by\n"
+                     + "\n".join(rows) + "\nVerify each match against the original notice.")
+    if kind == "category_seasonal" and data.get("trends"):
+        items = [str(t).split("_demand")[0].replace("_"," ") for t in data["trends"]]
+        return draft(f"{name} — before ordering, check units on hand, expiry and recent sales for: " + ", ".join(items) + ".")
+    if kind == "review_theme_emerged" and data.get("theme") == "delivery_late":
+        return draft(f"Reply draft: “We’re sorry your delivery took longer than expected. Please message {name} "
+                     "privately with your order reference so we can check where the delay happened.”")
+    if kind == "seasonal_perf_dip":
+        return draft(f"Member invite: “This week at {name}, pick two days to train. "
+                     "Which two days will you commit to?”")
+    if kind == "dormant_with_vera":
+        topic = "menu" if merchant.get("category_slug") == "restaurants" else "service list"
+        entries = " · ".join(offers[:3]) or "[name] — [price] — [what’s included]"
+        return draft(f"Google {topic} draft for {name}: {entries}. Which item should appear first?", "open_ended")
+    if kind == "winback_eligible":
+        return draft(f"For opted-in customers: “Hi, {name} here. It’s been a while. Would you like our latest service list?”")
+    if kind == "renewal_due":
+        perf = merchant.get("performance") or {}
+        if perf.get("views") and perf.get("calls") is not None:
+            return draft(f"{name} over {perf.get('window_days',30)} days: {perf['views']:,} profile views and "
+                         f"{perf['calls']} calls. Check how many became appointments before deciding on renewal.")
+    if kind == "perf_spike" and data.get("likely_driver") == "kids_yoga_post":
+        return draft(f"Follow-up draft: “Interested in kids’ yoga at {name}? Message us with your child’s age for class details.”")
+    return None
+
+
 def _action_body(state: ConversationState) -> str:
     kind = _kind(state)
     name = _merchant_name(state)
@@ -536,7 +613,7 @@ def handle_reply(payload: dict[str, Any]) -> dict[str, Any]:
             return _send(state, _greeting_body(state), "open_ended", "Continue the current topic after a greeting.")
         repeated = bool(state.last_inbound_norm and norm == state.last_inbound_norm)
 
-        if repeated and not customer_id and _is_positive(message) and _kind(state) != 'ipl_match_today':
+        if repeated and not customer_id and _is_positive(message) and not state.trigger:
             return _send(state, "What would you like to change in the draft?", "open_ended", "Clarify a repeated acknowledgement.")
         if repeated and len(norm.split()) >= 5 and len(state.messages) >= 3 and all(
                 _normalise(m["message"]) == norm for m in state.messages[-3:]):
@@ -587,6 +664,10 @@ def handle_reply(payload: dict[str, Any]) -> dict[str, Any]:
                 text = (f"{label} ki request note kar li. Clinic ki confirmation abhi baaki hai." if hindi else
                         f"Preference noted for {label}. Nothing is booked until {_merchant_name(state)} confirms.")
                 return _send(state, text, "none", "Acknowledge the selected time pending confirmation.")
+            if _kind(state) in {"customer_lapsed_hard", "customer_lapsed_soft"} and (
+                    state.merchant or {}).get("category_slug") == "gyms" and _is_positive(message):
+                return _send(state, f"Let’s keep the first session easy. Which evening suits you at {_merchant_name(state)}?",
+                             "open_ended", "Ask for a preferred day without booking a session.")
             if _kind(state) == "chronic_refill_due":
                 text = ("Request note kar li. Pharmacy ki confirmation ke baad hi delivery hogi." if hindi else
                         "Request noted. Delivery is pending confirmation from the pharmacy.")
@@ -594,6 +675,10 @@ def handle_reply(payload: dict[str, Any]) -> dict[str, Any]:
                 text = ("Aapka message note kar liya. Booking abhi confirm nahi hui hai." if hindi else
                         f"Thanks, your message is noted. For now, nothing is booked until {_merchant_name(state)} confirms.")
             return _send(state, text, "none", "Acknowledge without claiming a completed booking or dispatch.")
+
+        requested = _requested_draft(state, message)
+        if requested:
+            return requested
 
         if _kind(state) == "ipl_match_today" and _is_positive(message):
             data = (state.trigger or {}).get("payload") or {}

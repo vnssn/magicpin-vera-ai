@@ -573,14 +573,13 @@ def _h_seasonal_dip(category, merchant, trigger, customer):
     delta = payload.get("delta_pct")
     season_note = _clean_list_item(payload.get("season_note")) or "seasonal acquisition"
     agg = _aggregate_fact(merchant)
-    body = (
-        f"{who}, {metric} are down {_pct_abs(delta)} over 7 days — but this is the expected "
-        f"seasonal lull ({season_note}), not a leak. Keep acquisition spend low and focus on retention"
-    )
-    if agg:
-        body += f" across your {agg}"
-    body += ". Want me to draft a summer attendance challenge for them?"
-    return body, "open_ended", f"seasonal dip {_pct_abs(delta)} in {metric}; retention focus"
+    window = _window_text(payload.get("window"))
+    audience = f"your {agg}" if agg else "members"
+    body = f"{who}, {metric} fell {_pct_abs(delta)} in {window}."
+    if payload.get("is_expected_seasonal") and payload.get("season_note"):
+        body += f" That fits the {season_note}."
+    body += f" Want a one-week attendance challenge for {audience}?"
+    return body, "binary_yes_no", f"seasonal dip {_pct_abs(delta)} in {metric}; retention focus"
 
 
 def _h_perf_spike(category, merchant, trigger, customer):
@@ -651,7 +650,7 @@ def _h_review_theme(category, merchant, trigger, customer):
     body = f"{who}, {_fmt_num(occurrences) if occurrences else 'Several'} reviews in 30 days mention {theme}"
     if quote:
         body += f" — one says '{quote}'"
-    body += ". That's a fixable ops signal, not a product problem. Want me to draft a 2-line reply template and an ops note for your team?"
+    body += ". Want a reply your team can use without promising a delivery time?"
     return body, "binary_yes_no", f"review theme {theme} ({occurrences or 'multiple'} mentions)"
 
 
@@ -770,7 +769,7 @@ def _h_renewal(category, merchant, trigger, customer):
     body = f"{who}, your {plan} plan renews in {_fmt_num(days)} days"
     if amount:
         body += f" (₹{_fmt_num(amount)})"
-    body += f". Your 30-day profile shows {_perf_line(merchant)}. Want me to do a 10-minute profile tune-up before renewal so you renew with a clear next step?"
+    body += f". Want a quick rundown of {_merchant_name(merchant)}’s results before you decide?"
     return body, "binary_yes_no", f"renewal in {days} days for {plan}"
 
 
@@ -795,11 +794,11 @@ def _h_winback(category, merchant, trigger, customer):
     body = f"{who}, your plan expired"
     if days:
         body += f" {_fmt_num(days)} days ago"
-    if dip is not None:
+    if not lapsed and dip is not None:
         body += f" and profile actions are down {_pct_abs(dip)} since"
     if lapsed:
         body += f"; {_fmt_num(lapsed)} more customers have lapsed"
-    body += ". Want me to draft a 2-message winback — one to reactivate your profile, one to your lapsed list?"
+    body += ". Want a short return invite for customers who opted in?"
     return body, "binary_yes_no", f"winback after {days or 'multi'} days; {lapsed or 'several'} lapsed customers"
 
 
