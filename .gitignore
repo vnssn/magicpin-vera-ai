@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+submission-a.jsonl
+submission-b.jsonl
+*.log
+deploy/aws/vera-ec2-key.pem
+deploy/aws/deployment.json
+.tools/
+.generated/
+*.pem
+*.key
+.env.*
+!.env.example
+*.zip

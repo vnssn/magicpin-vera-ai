@@ -1,0 +1,20 @@
+services:
+  vera:
+    build: .
+    container_name: vera
+    ports:
+      - "8080:8080"
+    environment:
+      TEAM_NAME: ${TEAM_NAME:-Vera Rule-Based Team}
+      TEAM_MEMBERS: ${TEAM_MEMBERS:-Vera Builder}
+      CONTACT_EMAIL: ${CONTACT_EMAIL:-your-team@example.com}
+      VERA_MODEL: ${VERA_MODEL:-rule-based-context-composer}
+      VERA_VERSION: ${VERA_VERSION:-2.0.0}
+      SUBMITTED_AT: ${SUBMITTED_AT:-2026-12-23T00:00:00Z}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/v1/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
