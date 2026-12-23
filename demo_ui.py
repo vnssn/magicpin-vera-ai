@@ -8,7 +8,7 @@ merchant or customer.
 from __future__ import annotations
 
 import json
-import time
+from uuid import uuid4
 from pathlib import Path
 from typing import Any, Callable
 
@@ -76,7 +76,7 @@ SCENARIOS: list[dict[str, Any]] = [
         "label": "Restaurant — IPL match day",
         "merchant_id": "m_005_pizzajunction_restaurant_delhi",
         "trigger_id": "trg_010_ipl_match_delhi",
-        "description": "Saturday IPL nuance for SK Pizza Junction.",
+        "description": "Plan match-day takeaway orders for SK Pizza Junction.",
     },
     {
         "id": "supply",
@@ -169,7 +169,7 @@ def build_router(compose_func: Callable[..., dict[str, Any]]) -> APIRouter:
                 "scenario_id": scenario["id"],
             }
 
-        conversation_id = "demo_" + scenario["id"] + "_" + str(int(time.time()))
+        conversation_id = "demo_" + scenario["id"] + "_" + uuid4().hex
         conversation.start_conversation(
             conversation_id,
             merchant_id=merchant.get("merchant_id"),
@@ -179,6 +179,7 @@ def build_router(compose_func: Callable[..., dict[str, Any]]) -> APIRouter:
             customer=customer,
             category=category,
             first_body=result["body"],
+            demo=True,
         )
         identity = merchant.get("identity") or {}
         customer_identity = (customer or {}).get("identity") or {}
@@ -199,6 +200,8 @@ def build_router(compose_func: Callable[..., dict[str, Any]]) -> APIRouter:
 
     @router.post("/demo/reply")
     async def reply(body: DemoReplyBody):
+        if not conversation.is_demo(body.conversation_id):
+            raise HTTPException(status_code=404, detail="Restart this demo to continue.")
         result = conversation.handle_reply(
             {
                 "conversation_id": body.conversation_id,
@@ -272,9 +275,9 @@ CHAT_HTML = """<!doctype html>
 
     <div class="controls">
       <select id="scenario"></select>
-      <button id="start" onclick="startScenario()">Start conversation</button>
+      <button id="start" onclick="startScenario()">Restart conversation</button>
     </div>
-    <div class="scenario-note" id="note">Choose a scenario and press Start.</div>
+    <div class="scenario-note" id="note">Choose a scenario to start.</div>
 
     <div class="chat" id="chat">
       <div class="system">Pick a scenario above. Vera will compose the first WhatsApp message, then you can reply as the merchant or customer.</div>
@@ -299,7 +302,8 @@ CHAT_HTML = """<!doctype html>
     var conversationId = null;
     var merchantId = null;
     var customerId = null;
-    var turn = 2;
+    var turn = 1;
+    var generation = 0;
 
     function escapeText(value) {
       return String(value == null ? '' : value);
@@ -335,6 +339,7 @@ CHAT_HTML = """<!doctype html>
     function setComposer(enabled) {
       document.getElementById('input').disabled = !enabled;
       document.getElementById('send').disabled = !enabled;
+      document.querySelectorAll('.quick button').forEach(button => button.disabled = !enabled);
     }
 
     async function loadScenarios() {
@@ -370,32 +375,49 @@ CHAT_HTML = """<!doctype html>
     async function startScenario() {
       var select = document.getElementById('scenario');
       if (!select.value) return;
-      document.getElementById('chat').innerHTML = '';
+      const current = ++generation;
+      const scenario = select.value;
+      updateNote();
+      conversationId = merchantId = customerId = null;
+      turn = 1;
       setComposer(false);
-      var response = await fetch('/demo/start', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({scenario_id: select.value})
-      });
-      var data = await response.json();
-      if (data.action === 'skip') {
-        addSystem('No message sent. ' + data.reason);
-        return;
+      const input = document.getElementById('input');
+      input.value = '';
+      const chat = document.getElementById('chat');
+      chat.replaceChildren();
+      addSystem('Starting conversation…');
+      try {
+        const response = await fetch('/demo/start', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({scenario_id: scenario})
+        });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const data = await response.json();
+        if (current !== generation) return;
+        chat.replaceChildren();
+        if (data.action === 'skip') {
+          addSystem('No message sent. ' + data.reason);
+          return;
+        }
+        conversationId = data.conversation_id;
+        merchantId = data.merchant_id;
+        customerId = data.customer_id;
+        addMessage('bot', data.body, 'send_as: ' + data.send_as + ' | cta: ' + data.cta + ' | ' + data.rationale);
+        addSystem('You are replying as ' + (data.customer_name || data.merchant_name) + '.');
+        setComposer(true);
+      } catch (error) {
+        if (current !== generation) return;
+        chat.replaceChildren();
+        addSystem('Could not load this conversation. Press Restart conversation to retry.');
       }
-      conversationId = data.conversation_id;
-      merchantId = data.merchant_id;
-      customerId = data.customer_id;
-      turn = 2;
-      addMessage('bot', data.body, 'send_as: ' + data.send_as + ' | cta: ' + data.cta + ' | ' + data.rationale);
-      addSystem('Vera is the assistant. You are ' + (data.customer_name ? data.customer_name + ' (customer)' : (data.merchant_name || 'the merchant') + ' (merchant)') + '.');
-      setComposer(true);
-      document.getElementById('input').focus();
     }
 
     async function sendReply() {
       var input = document.getElementById('input');
       var text = input.value.trim();
-      if (!text || !conversationId) return;
+      if (input.disabled || !text || !conversationId) return;
+      const current = generation;
       input.value = '';
       setComposer(false);
       addMessage('user', text);
@@ -416,6 +438,7 @@ CHAT_HTML = """<!doctype html>
           throw new Error('HTTP ' + response.status);
         }
         var data = await response.json();
+        if (current !== generation) return;
         if (data.action === 'send') {
           addMessage('bot', data.body, 'cta: ' + data.cta + ' | ' + data.rationale);
           setComposer(true);
@@ -428,6 +451,7 @@ CHAT_HTML = """<!doctype html>
           setComposer(false);
         }
       } catch (error) {
+        if (current !== generation) return;
         addSystem('Reply failed: ' + error);
         setComposer(true);
       }
@@ -439,7 +463,8 @@ CHAT_HTML = """<!doctype html>
       sendReply();
     }
 
-    document.getElementById('scenario').addEventListener('change', updateNote);
+    setComposer(false);
+    document.getElementById('scenario').addEventListener('change', startScenario);
     loadScenarios().then(function() {
       if (document.getElementById('scenario').value) { startScenario(); }
     });

@@ -40,6 +40,7 @@ class ConversationState:
     ended: bool = False
     opted_out: bool = False
     action_confirmed: bool = False
+    demo: bool = False
 
 
 _states: dict[str, ConversationState] = {}
@@ -232,6 +233,7 @@ def start_conversation(
     customer: Optional[dict[str, Any]] = None,
     category: Optional[dict[str, Any]] = None,
     first_body: Optional[str] = None,
+    demo: bool = False,
 ) -> ConversationState:
     """Create or enrich a conversation before the first outbound message."""
 
@@ -242,6 +244,7 @@ def start_conversation(
             customer_id=customer_id,
             from_role="customer" if customer_id else "merchant",
         )
+        state.demo = demo
         state.trigger = trigger or state.trigger
         state.merchant = merchant or state.merchant
         state.customer = customer or state.customer
@@ -264,6 +267,12 @@ def is_active(conversation_id: str) -> bool:
     with _lock:
         state = _states.get(conversation_id)
         return bool(state and not state.ended)
+
+
+def is_demo(conversation_id: str) -> bool:
+    with _lock:
+        state = _states.get(conversation_id)
+        return bool(state and state.demo)
 
 
 def conversation_exists(conversation_id: str) -> bool:
@@ -410,15 +419,24 @@ def _clarify_body() -> str:
 
 
 def _greeting_body(state: ConversationState) -> str:
-    if state.customer_id:
-        return (
-            f"Hi! I'm helping {_merchant_name(state)} follow up on the {_kind(state)} message. "
-            "If now is not a good time, tell me and I'll pass that along."
-        )
-    return (
-        f"Hi! I'm here about the {_kind(state)} thread. "
-        "I can prepare the source summary and the next draft — want me to go ahead?"
-    )
+    name = _merchant_name(state)
+    data = (state.trigger or {}).get("payload") or {}
+    topics = {
+        "research_digest": "the new research summary",
+        "recall_due": "your cleaning appointment options",
+        "active_planning_intent": str(data.get("intent_topic") or "your plan").replace("_", " "),
+        "perf_dip": "the recent drop in " + str(data.get("metric") or "activity"),
+        "festival_upcoming": str(data.get("festival") or "festival") + " planning",
+        "competitor_opened": str(data.get("competitor_name") or "a new competitor") + " opening nearby",
+        "customer_lapsed_hard": "getting back to training",
+        "ipl_match_today": str(data.get("match") or "IPL") + " match-day takeaway",
+        "supply_alert": str(data.get("molecule") or "stock") + " batch checks",
+        "cde_opportunity": "the CDE webinar",
+    }
+    topic = topics.get(_kind(state), _kind(state).replace("_", " "))
+    if state.last_inbound_norm in {"hi", "hello", "hey", "namaste"}:
+        return f"I’m here! What would you like to know about {topic} for {name}?"
+    return f"Hi! We’re discussing {topic} for {name}. How can I help?"
 
 
 def _llm_reply(state: ConversationState) -> Optional[dict[str, Any]]:
@@ -490,20 +508,20 @@ def handle_reply(payload: dict[str, Any]) -> dict[str, Any]:
         if _is_opt_out(message):
             state.ended = True
             state.opted_out = True
-            if merchant_id and not customer_id:
+            if not state.demo and merchant_id and not customer_id:
                 _opted_out_merchants.add(str(merchant_id))
-            if customer_id:
+            if not state.demo and customer_id:
                 _opted_out_customers.add(str(customer_id))
             return _end(
                 "Recipient explicitly opted out; closing the conversation and suppressing future sends."
             )
 
-        if state.ended or is_opted_out(merchant_id, customer_id):
+        if state.ended or (not state.demo and is_opted_out(merchant_id, customer_id)):
             return _end("This conversation has already closed.")
         if re.fullmatch(r"no(?: thanks| thank you)?|nah[i]?|nope|cancel|don t proceed|do not proceed", norm):
             state.ended = True
             return _end("Declined this request. No action taken.")
-        if merchant_id:
+        if merchant_id and not state.demo:
             state.merchant = store.find_merchant(merchant_id) or state.merchant
             slug = (state.merchant or {}).get("category_slug")
             if slug:
@@ -513,9 +531,19 @@ def handle_reply(payload: dict[str, Any]) -> dict[str, Any]:
             return _wait(3600 if state.wait_count > 1 else 1800, "Defer even when the reply starts with yes.")
 
         # 2. Canned WhatsApp Business auto-replies.
+        if re.fullmatch(r"hi+|hey+|hello+|namaste|good morning|good evening|good afternoon", norm):
+            state.last_inbound_norm = norm
+            return _send(state, _greeting_body(state), "open_ended", "Continue the current topic after a greeting.")
         repeated = bool(state.last_inbound_norm and norm == state.last_inbound_norm)
-        if _is_auto_reply(message) or repeated:
-            count = _auto_count(customer_id or merchant_id, norm)
+
+        if repeated and not customer_id and _is_positive(message) and _kind(state) != 'ipl_match_today':
+            return _send(state, "What would you like to change in the draft?", "open_ended", "Clarify a repeated acknowledgement.")
+        if repeated and len(norm.split()) >= 5 and len(state.messages) >= 3 and all(
+                _normalise(m["message"]) == norm for m in state.messages[-3:]):
+            state.ended = True
+            return _end("Identical long reply three times. Closing the conversation.")
+        if _is_auto_reply(message):
+            count = _auto_count(conversation_id if state.demo else customer_id or merchant_id, norm)
             state.auto_reply_count = max(state.auto_reply_count, count)
             state.last_inbound_norm = norm
             if count >= 3:
@@ -566,6 +594,17 @@ def handle_reply(payload: dict[str, Any]) -> dict[str, Any]:
                 text = ("Aapka message note kar liya. Booking abhi confirm nahi hui hai." if hindi else
                         f"Thanks, your message is noted. For now, nothing is booked until {_merchant_name(state)} confirms.")
             return _send(state, text, "none", "Acknowledge without claiming a completed booking or dispatch.")
+
+        if _kind(state) == "ipl_match_today" and _is_positive(message):
+            data = (state.trigger or {}).get("payload") or {}
+            match = data.get("match") or "the match"
+            if state.action_confirmed:
+                return _send(state, "What pickup cutoff should I add to the match-day post?", "open_ended",
+                             "Ask for the missing pickup time before publishing.")
+            state.action_confirmed = True
+            return _send(state, f"Takeaway draft: “Watching {match}? Order from {_merchant_name(state)} "
+                         "and pick up before the first ball. Message us for pickup times.” "
+                         "What pickup cutoff should I add?", "open_ended", "Draft for the selected match and restaurant.")
 
         if _kind(state) in {"research_digest", "research_digest_release", "cde_opportunity",
                             "supply_alert", "regulation_change"} and (
