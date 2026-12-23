@@ -228,7 +228,14 @@ CHAT_HTML = """<!doctype html>
     header { background: #075e54; color: white; padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
     header h1 { font-size: 18px; margin: 0; }
     header p { font-size: 12px; margin: 2px 0 0; opacity: .85; }
-    header a { color: #d9fdd3; font-size: 13px; }
+    header nav { display: flex; align-items: center; gap: 16px; flex-shrink: 0; }
+    header a { color: #fff; font-size: 13px; text-underline-offset: 3px; }
+    header .source { font-weight: 600; padding: 8px 12px; border: 1px solid #ffffff80; border-radius: 8px; text-decoration: none; }
+    header .source:hover, header .source:focus-visible { background: #fff; color: #075e54; }
+    @media (max-width: 650px) {
+      header { flex-direction: column; align-items: stretch; }
+      header .source { margin-left: auto; }
+    }
     .controls { background: #fff; border-bottom: 1px solid #ddd; padding: 12px 16px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     .controls select { flex: 1; min-width: 260px; padding: 9px 10px; border: 1px solid #ccc; border-radius: 8px; font-size: 14px; }
     button { background: #075e54; color: white; border: 0; border-radius: 8px; padding: 9px 14px; font-size: 14px; cursor: pointer; }
@@ -256,7 +263,11 @@ CHAT_HTML = """<!doctype html>
         <h1>Vera Chat Demo</h1>
         <p>Vera is the assistant. You reply as the merchant or customer being helped. No real WhatsApp messages are sent.</p>
       </div>
-      <div><a href="/docs">API docs</a> &nbsp; <a href="/status">Status</a></div>
+      <nav aria-label="Project links">
+        <a href="/docs">API docs</a>
+        <a href="/status">Status</a>
+        <a class="source" href="https://github.com/vnssn/magicpin-vera-ai" target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>
+      </nav>
     </header>
 
     <div class="controls">
